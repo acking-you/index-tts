@@ -3,45 +3,39 @@ import os
 import sys
 import threading
 import time
+import shutil
+from datetime import datetime
+import re
 
 import warnings
-
-import numpy as np
-
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
-
-import pandas as pd
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(current_dir)
 sys.path.append(os.path.join(current_dir, "indextts"))
 
 import argparse
-parser = argparse.ArgumentParser(
-    description="IndexTTS WebUI",
-    formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-)
+parser = argparse.ArgumentParser(description="IndexTTS WebUI")
 parser.add_argument("--verbose", action="store_true", default=False, help="Enable verbose mode")
 parser.add_argument("--port", type=int, default=7860, help="Port to run the web UI on")
-parser.add_argument("--host", type=str, default="0.0.0.0", help="Host to run the web UI on")
-parser.add_argument("--model_dir", type=str, default="./checkpoints", help="Model checkpoints directory")
-parser.add_argument("--fp16", action="store_true", default=False, help="Use FP16 for inference if available")
-parser.add_argument("--deepspeed", action="store_true", default=False, help="Use DeepSpeed to accelerate if available")
-parser.add_argument("--cuda_kernel", action="store_true", default=False, help="Use CUDA kernel for inference if available")
-parser.add_argument("--gui_seg_tokens", type=int, default=120, help="GUI: Max tokens per generation segment")
+parser.add_argument("--host", type=str, default="127.0.0.1", help="Host to run the web UI on")
+parser.add_argument("--model_dir", type=str, default="checkpoints", help="Model checkpoints directory")
+parser.add_argument("--input_dir", type=str, default="input", help="Directory to save uploaded reference audio files")
 cmd_args = parser.parse_args()
 
 if not os.path.exists(cmd_args.model_dir):
     print(f"Model directory {cmd_args.model_dir} does not exist. Please download the model first.")
     sys.exit(1)
 
+# Create input directory for reference audio files
+os.makedirs(cmd_args.input_dir, exist_ok=True)
+
 for file in [
+    "bigvgan_generator.pth",
     "bpe.model",
     "gpt.pth",
     "config.yaml",
-    "s2mel.pth",
-    "wav2vec2bert_stats.pt"
 ]:
     file_path = os.path.join(cmd_args.model_dir, file)
     if not os.path.exists(file_path):
@@ -49,75 +43,122 @@ for file in [
         sys.exit(1)
 
 import gradio as gr
-from indextts.infer_v2 import IndexTTS2
+
+from indextts.infer import IndexTTS
 from tools.i18n.i18n import I18nAuto
 
-i18n = I18nAuto(language="Auto")
+i18n = I18nAuto(language="zh_CN")
 MODE = 'local'
-tts = IndexTTS2(model_dir=cmd_args.model_dir,
-                cfg_path=os.path.join(cmd_args.model_dir, "config.yaml"),
-                use_fp16=cmd_args.fp16,
-                use_deepspeed=cmd_args.deepspeed,
-                use_cuda_kernel=cmd_args.cuda_kernel,
-                )
-# 支持的语言列表
-LANGUAGES = {
-    "中文": "zh_CN",
-    "English": "en_US"
-}
-EMO_CHOICES = [i18n("与音色参考音频相同"),
-                i18n("使用情感参考音频"),
-                i18n("使用情感向量控制"),
-                i18n("使用情感描述文本控制")]
-EMO_CHOICES_BASE = EMO_CHOICES[:3]  # 基础选项
-EMO_CHOICES_EXPERIMENTAL = EMO_CHOICES  # 全部选项（包括文本描述）
+tts = IndexTTS(model_dir=cmd_args.model_dir, cfg_path=os.path.join(cmd_args.model_dir, "config.yaml"),)
+
+# Log startup information
+print("=" * 50)
+print("🎙️ IndexTTS WebUI 启动成功")
+print(f"📁 参考音频输入目录: {cmd_args.input_dir}")
+print(f"💾 上传的音频文件将自动保存到: {cmd_args.input_dir}/")
+
+# Check existing reference audio files
+def get_reference_audio_files():
+    """Get list of audio files in the input directory"""
+    audio_extensions = ['.wav', '.mp3', '.m4a', '.flac', '.aac', '.ogg']
+    audio_files = []
+    if os.path.exists(cmd_args.input_dir):
+        for file in os.listdir(cmd_args.input_dir):
+            if any(file.lower().endswith(ext) for ext in audio_extensions):
+                audio_files.append(os.path.join(cmd_args.input_dir, file))
+    return sorted(audio_files)
+
+def _sanitize_filename(name: str) -> str:
+    """Sanitize filename to avoid dangerous characters and paths."""
+    # Remove directory components and invalid characters
+    name = os.path.basename(name.strip())
+    # Replace invalid chars with underscore
+    name = re.sub(r"[^\w\-. ]", "_", name)
+    # Avoid empty name
+    return name or "ref_audio"
+
+def save_uploaded_audio(audio_file, custom_name: str | None = None):
+    """Save uploaded audio file to input directory and return the saved path.
+
+    If custom_name is provided, use it (respecting extension if present).
+    Otherwise, use a timestamped default.
+    """
+    if audio_file is None:
+        return None
+
+    audio_extensions = ['.wav', '.mp3', '.m4a', '.flac', '.aac', '.ogg']
+
+    try:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        original_name = os.path.basename(audio_file)
+        orig_base, orig_ext = os.path.splitext(original_name)
+
+        dest_filename = None
+        if custom_name and custom_name.strip():
+            custom_name = _sanitize_filename(custom_name)
+            base, ext = os.path.splitext(custom_name)
+            if ext == "":
+                ext = orig_ext if orig_ext.lower() in audio_extensions else ".wav"
+            # Validate extension
+            if ext.lower() not in audio_extensions:
+                print(f"⚠️ 不支持的扩展名 {ext}，将使用原始扩展名或 .wav")
+                ext = orig_ext if orig_ext.lower() in audio_extensions else ".wav"
+            if base == "":
+                base = f"ref_{timestamp}"
+            dest_filename = f"{base}{ext}"
+        else:
+            # default naming: ref_{timestamp}_{orig_base}{orig_ext}
+            base = f"ref_{timestamp}_{orig_base if orig_base else 'audio'}"
+            ext = orig_ext if orig_ext.lower() in audio_extensions else ".wav"
+            dest_filename = f"{base}{ext}"
+
+        dest_path = os.path.join(cmd_args.input_dir, dest_filename)
+        # Avoid overwrite: if exists, append timestamp suffix
+        if os.path.exists(dest_path):
+            base_no_ext, ext = os.path.splitext(dest_filename)
+            dest_path = os.path.join(cmd_args.input_dir, f"{base_no_ext}_{timestamp}{ext}")
+
+        shutil.copy2(audio_file, dest_path)
+        print(f"📁 参考音频已保存: {dest_path}")
+        return dest_path
+    except Exception as e:
+        print(f"❌ 保存音频文件失败: {e}")
+        return audio_file
+
+# Display existing reference audio files
+existing_files = get_reference_audio_files()
+if existing_files:
+    print(f"📂 发现 {len(existing_files)} 个现有参考音频文件:")
+    for i, file in enumerate(existing_files[:5], 1):  # Show first 5 files
+        print(f"   {i}. {os.path.basename(file)}")
+    if len(existing_files) > 5:
+        print(f"   ... 还有 {len(existing_files) - 5} 个文件")
+else:
+    print("📂 当前无参考音频文件，上传音频后将自动保存")
+print("=" * 50)
+
 
 os.makedirs("outputs/tasks",exist_ok=True)
 os.makedirs("prompts",exist_ok=True)
 
-MAX_LENGTH_TO_USE_SPEED = 70
-with open("examples/cases.jsonl", "r", encoding="utf-8") as f:
+with open("tests/cases.jsonl", "r", encoding="utf-8") as f:
     example_cases = []
     for line in f:
         line = line.strip()
         if not line:
             continue
         example = json.loads(line)
-        if example.get("emo_audio",None):
-            emo_audio_path = os.path.join("examples",example["emo_audio"])
-        else:
-            emo_audio_path = None
-        example_cases.append([os.path.join("examples", example.get("prompt_audio", "sample_prompt.wav")),
-                              EMO_CHOICES[example.get("emo_mode",0)],
-                              example.get("text"),
-                             emo_audio_path,
-                             example.get("emo_weight",1.0),
-                             example.get("emo_text",""),
-                             example.get("emo_vec_1",0),
-                             example.get("emo_vec_2",0),
-                             example.get("emo_vec_3",0),
-                             example.get("emo_vec_4",0),
-                             example.get("emo_vec_5",0),
-                             example.get("emo_vec_6",0),
-                             example.get("emo_vec_7",0),
-                             example.get("emo_vec_8",0),
-                             example.get("emo_text") is not None]
-                             )
+        example_cases.append([os.path.join("tests", example.get("prompt_audio", "sample_prompt.wav")),
+                              example.get("text"), ["普通推理", "批次推理"][example.get("infer_mode", 0)]])
 
-def normalize_emo_vec(emo_vec):
-    # emotion factors for better user experience
-    k_vec = [0.75,0.70,0.80,0.80,0.75,0.75,0.55,0.45]
-    tmp = np.array(k_vec) * np.array(emo_vec)
-    if np.sum(tmp) > 0.8:
-        tmp = tmp * 0.8/ np.sum(tmp)
-    return tmp.tolist()
-
-def gen_single(emo_control_method,prompt, text,
-               emo_ref_path, emo_weight,
-               vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8,
-               emo_text,emo_random,
-               max_text_tokens_per_segment=120,
+def gen_single(prompt, selected_reference, text, infer_mode, max_text_tokens_per_sentence=120, sentences_bucket_max_size=4,
                 *args, progress=gr.Progress()):
+    # Determine which audio to use for generation
+    final_prompt = get_final_prompt_audio(prompt, selected_reference)
+    
+    if final_prompt is None:
+        raise gr.Error("请上传参考音频或选择已有的参考音频文件")
+    
     output_path = None
     if not output_path:
         output_path = os.path.join("outputs", f"spk_{int(time.time())}.wav")
@@ -137,111 +178,132 @@ def gen_single(emo_control_method,prompt, text,
         # "typical_sampling": bool(typical_sampling),
         # "typical_mass": float(typical_mass),
     }
-    if type(emo_control_method) is not int:
-        emo_control_method = emo_control_method.value
-    if emo_control_method == 0:  # emotion from speaker
-        emo_ref_path = None  # remove external reference audio
-    if emo_control_method == 1:  # emotion from reference audio
-        # normalize emo_alpha for better user experience
-        emo_weight = emo_weight * 0.8
-        pass
-    if emo_control_method == 2:  # emotion from custom vectors
-        vec = [vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8]
-        vec = normalize_emo_vec(vec)
+    if infer_mode == "普通推理":
+        output = tts.infer(final_prompt, text, output_path, verbose=cmd_args.verbose,
+                           max_text_tokens_per_sentence=int(max_text_tokens_per_sentence),
+                           **kwargs)
     else:
-        # don't use the emotion vector inputs for the other modes
-        vec = None
-
-    if emo_text == "":
-        # erase empty emotion descriptions; `infer()` will then automatically use the main prompt
-        emo_text = None
-
-    print(f"Emo control mode:{emo_control_method},weight:{emo_weight},vec:{vec}")
-    output = tts.infer(spk_audio_prompt=prompt, text=text,
-                       output_path=output_path,
-                       emo_audio_prompt=emo_ref_path, emo_alpha=emo_weight,
-                       emo_vector=vec,
-                       use_emo_text=(emo_control_method==3), emo_text=emo_text,use_random=emo_random,
-                       verbose=cmd_args.verbose,
-                       max_text_tokens_per_segment=int(max_text_tokens_per_segment),
-                       **kwargs)
+        # 批次推理
+        output = tts.infer_fast(final_prompt, text, output_path, verbose=cmd_args.verbose,
+            max_text_tokens_per_sentence=int(max_text_tokens_per_sentence),
+            sentences_bucket_max_size=(sentences_bucket_max_size),
+            **kwargs)
     return gr.update(value=output,visible=True)
 
-def update_prompt_audio():
-    update_button = gr.update(interactive=True)
-    return update_button
+def update_prompt_audio(audio_file, custom_name):
+    """Handle uploaded audio and save it to input directory, then refresh list.
+
+    The filename is required but prefilled; if empty, we auto-generate one.
+    """
+    if audio_file is not None:
+        # Ensure a filename exists; if not, prefill a sensible default
+        if not custom_name or not str(custom_name).strip():
+            custom_name = f"ref_{time.strftime('%Y%m%d_%H%M%S')}"
+
+        saved_path = save_uploaded_audio(audio_file, custom_name)
+        # refresh dropdown choices
+        files = get_reference_audio_files()
+        choices = [os.path.basename(f) for f in files] if files else []
+        value = os.path.basename(saved_path) if saved_path and os.path.exists(saved_path) else (choices[0] if choices else None)
+        # also update the textbox to reflect the final saved filename
+        filename_value = os.path.basename(saved_path) if saved_path else custom_name
+        # Important: cannot programmatically set file input value in browsers;
+        # clear the upload field and guide users to the dropdown/reference.
+        return None, gr.update(choices=choices, value=value), gr.update(value=filename_value), os.path.basename(saved_path)
+    # no file uploaded; keep as is
+    files = get_reference_audio_files()
+    choices = [os.path.basename(f) for f in files] if files else []
+    return audio_file, gr.update(choices=choices), gr.update(), ""
+
+def refresh_reference_list():
+    """Refresh the reference audio dropdown list"""
+    reference_files = get_reference_audio_files()
+    reference_choices = [os.path.basename(f) for f in reference_files] if reference_files else []
+    return gr.update(choices=reference_choices, value=reference_choices[0] if reference_choices else None)
+
+def select_reference_audio(selected_filename):
+    """Load selected reference audio file"""
+    if selected_filename:
+        full_path = os.path.join(cmd_args.input_dir, selected_filename)
+        if os.path.exists(full_path):
+            return full_path
+    return None
+
+def get_final_prompt_audio(uploaded_audio, selected_reference):
+    """Determine which audio to use for generation.
+
+    Prefer selected reference (from library) over transient uploaded audio, so
+    users can rename and pick from the library explicitly.
+    """
+    if selected_reference:
+        full_path = os.path.join(cmd_args.input_dir, selected_reference)
+        if os.path.exists(full_path):
+            return full_path
+    if uploaded_audio is not None:
+        return uploaded_audio
+    return None
 
 with gr.Blocks(title="IndexTTS Demo") as demo:
     mutex = threading.Lock()
     gr.HTML('''
-    <h2><center>IndexTTS2: A Breakthrough in Emotionally Expressive and Duration-Controlled Auto-Regressive Zero-Shot Text-to-Speech</h2>
+    <h2><center>IndexTTS: An Industrial-Level Controllable and Efficient Zero-Shot Text-To-Speech System</h2>
+    <h2><center>(一款工业级可控且高效的零样本文本转语音系统)</h2>
 <p align="center">
-<a href='https://arxiv.org/abs/2506.21619'><img src='https://img.shields.io/badge/ArXiv-2506.21619-red'></a>
+<a href='https://arxiv.org/abs/2502.05512'><img src='https://img.shields.io/badge/ArXiv-2502.05512-red'></a>
 </p>
     ''')
-
-    with gr.Tab(i18n("音频生成")):
+    with gr.Tab("音频生成"):
         with gr.Row():
             os.makedirs("prompts",exist_ok=True)
-            prompt_audio = gr.Audio(label=i18n("音色参考音频"),key="prompt_audio",
-                                    sources=["upload","microphone"],type="filepath")
-            prompt_list = os.listdir("prompts")
-            default = ''
-            if prompt_list:
-                default = prompt_list[0]
-            with gr.Column():
-                input_text_single = gr.TextArea(label=i18n("文本"),key="input_text_single", placeholder=i18n("请输入目标文本"), info=f"{i18n('当前模型版本')}{tts.model_version or '1.0'}")
-                gen_button = gr.Button(i18n("生成语音"), key="gen_button",interactive=True)
-            output_audio = gr.Audio(label=i18n("生成结果"), visible=True,key="output_audio")
-        experimental_checkbox = gr.Checkbox(label=i18n("显示实验功能"),value=False)
-        with gr.Accordion(i18n("功能设置")):
-            # 情感控制选项部分
-            with gr.Row():
-                emo_control_method = gr.Radio(
-                    choices=EMO_CHOICES_BASE,
-                    type="index",
-                    value=EMO_CHOICES_BASE[0],label=i18n("情感控制方式"))
-        # 情感参考音频部分
-        with gr.Group(visible=False) as emotion_reference_group:
-            with gr.Row():
-                emo_upload = gr.Audio(label=i18n("上传情感参考音频"), type="filepath")
-
-        # 情感随机采样
-        with gr.Row(visible=False) as emotion_randomize_group:
-            emo_random = gr.Checkbox(label=i18n("情感随机采样"), value=False)
-
-        # 情感向量控制部分
-        with gr.Group(visible=False) as emotion_vector_group:
-            with gr.Row():
-                with gr.Column():
-                    vec1 = gr.Slider(label=i18n("喜"), minimum=0.0, maximum=1.0, value=0.0, step=0.05)
-                    vec2 = gr.Slider(label=i18n("怒"), minimum=0.0, maximum=1.0, value=0.0, step=0.05)
-                    vec3 = gr.Slider(label=i18n("哀"), minimum=0.0, maximum=1.0, value=0.0, step=0.05)
-                    vec4 = gr.Slider(label=i18n("惧"), minimum=0.0, maximum=1.0, value=0.0, step=0.05)
-                with gr.Column():
-                    vec5 = gr.Slider(label=i18n("厌恶"), minimum=0.0, maximum=1.0, value=0.0, step=0.05)
-                    vec6 = gr.Slider(label=i18n("低落"), minimum=0.0, maximum=1.0, value=0.0, step=0.05)
-                    vec7 = gr.Slider(label=i18n("惊喜"), minimum=0.0, maximum=1.0, value=0.0, step=0.05)
-                    vec8 = gr.Slider(label=i18n("平静"), minimum=0.0, maximum=1.0, value=0.0, step=0.05)
-
-        with gr.Group(visible=False) as emo_text_group:
-            with gr.Row():
-                emo_text = gr.Textbox(label=i18n("情感描述文本"),
-                                      placeholder=i18n("请输入情绪描述（或留空以自动使用目标文本作为情绪描述）"),
-                                      value="",
-                                      info=i18n("例如：委屈巴巴、危险在悄悄逼近"))
-
-
-        with gr.Row(visible=False) as emo_weight_group:
-            emo_weight = gr.Slider(label=i18n("情感权重"), minimum=0.0, maximum=1.0, value=0.8, step=0.01)
-
-        with gr.Accordion(i18n("高级生成参数设置"), open=False,visible=False) as advanced_settings_group:
+            with gr.Column(scale=1):
+                # Reference audio upload (for importing into library)
+                prompt_audio = gr.Audio(
+                    label="上传参考音频（可先试听，保存入库后用于生成）",
+                    key="prompt_audio",
+                    sources=["upload","microphone"],
+                    type="filepath"
+                )
+                with gr.Row():
+                    filename_input = gr.Textbox(
+                        label="自定义文件名（必填）",
+                        placeholder="例如：my_ref 或 my_ref.wav（不含路径）",
+                        value=f"ref_{time.strftime('%Y%m%d_%H%M%S')}.wav",
+                        key="filename_input",
+                    )
+                save_to_lib_btn = gr.Button("💾 保存到参考库", size="sm")
+                saved_filename = gr.Textbox(
+                    label="已保存文件名",
+                    interactive=False,
+                    placeholder="点击上方“保存到参考库”后显示",
+                    key="saved_filename",
+                )
+                
+                # Reference audio selection from input folder
+                reference_files = get_reference_audio_files()
+                reference_choices = [os.path.basename(f) for f in reference_files] if reference_files else []
+                reference_dropdown = gr.Dropdown(
+                    choices=reference_choices,
+                    label="或选择已有参考音频",
+                    value=reference_choices[0] if reference_choices else None,
+                    interactive=True,
+                    key="reference_dropdown"
+                )
+                
+                refresh_button = gr.Button("🔄 刷新音频列表", size="sm")
+                
+            with gr.Column(scale=2):
+                input_text_single = gr.TextArea(label="文本",key="input_text_single", placeholder="请输入目标文本", info="当前模型版本{}".format(tts.model_version or "1.0"))
+                infer_mode = gr.Radio(choices=["普通推理", "批次推理"], label="推理模式",info="批次推理：更适合长句，性能翻倍",value="普通推理")        
+                gen_button = gr.Button("生成语音", key="gen_button",interactive=True, variant="primary")
+            
+        output_audio = gr.Audio(label="生成结果", visible=True,key="output_audio")
+        with gr.Accordion("高级生成参数设置", open=False):
             with gr.Row():
                 with gr.Column(scale=1):
-                    gr.Markdown(f"**{i18n('GPT2 采样设置')}** _{i18n('参数会影响音频多样性和生成速度详见')} [Generation strategies](https://huggingface.co/docs/transformers/main/en/generation_strategies)._")
+                    gr.Markdown("**GPT2 采样设置** _参数会影响音频多样性和生成速度详见[Generation strategies](https://huggingface.co/docs/transformers/main/en/generation_strategies)_")
                     with gr.Row():
-                        do_sample = gr.Checkbox(label="do_sample", value=True, info=i18n("是否进行采样"))
-                        temperature = gr.Slider(label="temperature", minimum=0.1, maximum=2.0, value=0.8, step=0.1)
+                        do_sample = gr.Checkbox(label="do_sample", value=True, info="是否进行采样")
+                        temperature = gr.Slider(label="temperature", minimum=0.1, maximum=2.0, value=1.0, step=0.1)
                     with gr.Row():
                         top_p = gr.Slider(label="top_p", minimum=0.0, maximum=1.0, value=0.8, step=0.01)
                         top_k = gr.Slider(label="top_k", minimum=0, maximum=100, value=30, step=1)
@@ -249,22 +311,25 @@ with gr.Blocks(title="IndexTTS Demo") as demo:
                     with gr.Row():
                         repetition_penalty = gr.Number(label="repetition_penalty", precision=None, value=10.0, minimum=0.1, maximum=20.0, step=0.1)
                         length_penalty = gr.Number(label="length_penalty", precision=None, value=0.0, minimum=-2.0, maximum=2.0, step=0.1)
-                    max_mel_tokens = gr.Slider(label="max_mel_tokens", value=1500, minimum=50, maximum=tts.cfg.gpt.max_mel_tokens, step=10, info=i18n("生成Token最大数量，过小导致音频被截断"), key="max_mel_tokens")
+                    max_mel_tokens = gr.Slider(label="max_mel_tokens", value=600, minimum=50, maximum=tts.cfg.gpt.max_mel_tokens, step=10, info="生成Token最大数量，过小导致音频被截断", key="max_mel_tokens")
                     # with gr.Row():
                     #     typical_sampling = gr.Checkbox(label="typical_sampling", value=False, info="不建议使用")
                     #     typical_mass = gr.Slider(label="typical_mass", value=0.9, minimum=0.0, maximum=1.0, step=0.1)
                 with gr.Column(scale=2):
-                    gr.Markdown(f'**{i18n("分句设置")}** _{i18n("参数会影响音频质量和生成速度")}_')
+                    gr.Markdown("**分句设置** _参数会影响音频质量和生成速度_")
                     with gr.Row():
-                        initial_value = max(20, min(tts.cfg.gpt.max_text_tokens, cmd_args.gui_seg_tokens))
-                        max_text_tokens_per_segment = gr.Slider(
-                            label=i18n("分句最大Token数"), value=initial_value, minimum=20, maximum=tts.cfg.gpt.max_text_tokens, step=2, key="max_text_tokens_per_segment",
-                            info=i18n("建议80~200之间，值越大，分句越长；值越小，分句越碎；过小过大都可能导致音频质量不高"),
+                        max_text_tokens_per_sentence = gr.Slider(
+                            label="分句最大Token数", value=120, minimum=20, maximum=tts.cfg.gpt.max_text_tokens, step=2, key="max_text_tokens_per_sentence",
+                            info="建议80~200之间，值越大，分句越长；值越小，分句越碎；过小过大都可能导致音频质量不高",
                         )
-                    with gr.Accordion(i18n("预览分句结果"), open=True) as segments_settings:
-                        segments_preview = gr.Dataframe(
-                            headers=[i18n("序号"), i18n("分句内容"), i18n("Token数")],
-                            key="segments_preview",
+                        sentences_bucket_max_size = gr.Slider(
+                            label="分句分桶的最大容量（批次推理生效）", value=4, minimum=1, maximum=16, step=1, key="sentences_bucket_max_size",
+                            info="建议2-8之间，值越大，一批次推理包含的分句数越多，过大可能导致内存溢出",
+                        )
+                    with gr.Accordion("预览分句结果", open=True) as sentences_settings:
+                        sentences_preview = gr.Dataframe(
+                            headers=["序号", "分句内容", "Token数"],
+                            key="sentences_preview",
                             wrap=True,
                         )
             advanced_params = [
@@ -273,128 +338,96 @@ with gr.Blocks(title="IndexTTS Demo") as demo:
                 # typical_sampling, typical_mass,
             ]
         
-        if len(example_cases) > 2:
-            example_table = gr.Examples(
-                examples=example_cases[:-2],
-                examples_per_page=20,
-                inputs=[prompt_audio,
-                        emo_control_method,
-                        input_text_single,
-                        emo_upload,
-                        emo_weight,
-                        emo_text,
-                        vec1,vec2,vec3,vec4,vec5,vec6,vec7,vec8,experimental_checkbox]
-            )
-        elif len(example_cases) > 0:
-            example_table = gr.Examples(
-                examples=example_cases,
-                examples_per_page=20,
-                inputs=[prompt_audio,
-                        emo_control_method,
-                        input_text_single,
-                        emo_upload,
-                        emo_weight,
-                        emo_text,
-                        vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8, experimental_checkbox]
-            )
+        if len(example_cases) > 0:
+            if reference_choices:
+                # Preselect a reference audio from the library for examples
+                example_rows = []
+                default_ref = reference_choices[0]
+                for e in example_cases:
+                    # e = [prompt_audio_path, text, infer_mode]
+                    example_rows.append([e[0], default_ref, e[1], e[2]])
+                gr.Examples(
+                    examples=example_rows,
+                    inputs=[prompt_audio, reference_dropdown, input_text_single, infer_mode],
+                )
+            else:
+                # No reference files available; bind without dropdown
+                gr.Examples(
+                    examples=example_cases,
+                    inputs=[prompt_audio, input_text_single, infer_mode],
+                )
 
-    def on_input_text_change(text, max_text_tokens_per_segment):
+    def on_input_text_change(text, max_tokens_per_sentence):
         if text and len(text) > 0:
             text_tokens_list = tts.tokenizer.tokenize(text)
 
-            segments = tts.tokenizer.split_segments(text_tokens_list, max_text_tokens_per_segment=int(max_text_tokens_per_segment))
+            sentences = tts.tokenizer.split_sentences(text_tokens_list, max_tokens_per_sentence=int(max_tokens_per_sentence))
             data = []
-            for i, s in enumerate(segments):
-                segment_str = ''.join(s)
+            for i, s in enumerate(sentences):
+                sentence_str = ''.join(s)
                 tokens_count = len(s)
-                data.append([i, segment_str, tokens_count])
+                data.append([i, sentence_str, tokens_count])
+            
             return {
-                segments_preview: gr.update(value=data, visible=True, type="array"),
+                sentences_preview: gr.update(value=data, visible=True, type="array"),
             }
         else:
-            df = pd.DataFrame([], columns=[i18n("序号"), i18n("分句内容"), i18n("Token数")])
+            import pandas as pd
+            df = pd.DataFrame([], columns=["序号", "分句内容", "Token数"])
             return {
-                segments_preview: gr.update(value=df),
+                sentences_preview: gr.update(value=df)
             }
-
-    def on_method_select(emo_control_method):
-        if emo_control_method == 1:  # emotion reference audio
-            return (gr.update(visible=True),
-                    gr.update(visible=False),
-                    gr.update(visible=False),
-                    gr.update(visible=False),
-                    gr.update(visible=True)
-                    )
-        elif emo_control_method == 2:  # emotion vectors
-            return (gr.update(visible=False),
-                    gr.update(visible=True),
-                    gr.update(visible=True),
-                    gr.update(visible=False),
-                    gr.update(visible=False)
-                    )
-        elif emo_control_method == 3:  # emotion text description
-            return (gr.update(visible=False),
-                    gr.update(visible=True),
-                    gr.update(visible=False),
-                    gr.update(visible=True),
-                    gr.update(visible=True)
-                    )
-        else:  # 0: same as speaker voice
-            return (gr.update(visible=False),
-                    gr.update(visible=False),
-                    gr.update(visible=False),
-                    gr.update(visible=False),
-                    gr.update(visible=False)
-                    )
-
-    def on_experimental_change(is_exp):
-        # 切换情感控制选项
-        # 第三个返回值实际没有起作用
-        if is_exp:
-            return gr.update(choices=EMO_CHOICES_EXPERIMENTAL, value=EMO_CHOICES_EXPERIMENTAL[0]), gr.update(visible=True),gr.update(value=example_cases)
-        else:
-            return gr.update(choices=EMO_CHOICES_BASE, value=EMO_CHOICES_BASE[0]), gr.update(visible=False),gr.update(value=example_cases[:-2])
-
-    emo_control_method.select(on_method_select,
-        inputs=[emo_control_method],
-        outputs=[emotion_reference_group,
-                 emotion_randomize_group,
-                 emotion_vector_group,
-                 emo_text_group,
-                 emo_weight_group]
-    )
 
     input_text_single.change(
         on_input_text_change,
-        inputs=[input_text_single, max_text_tokens_per_segment],
-        outputs=[segments_preview]
+        inputs=[input_text_single, max_text_tokens_per_sentence],
+        outputs=[sentences_preview]
     )
-
-    experimental_checkbox.change(
-        on_experimental_change,
-        inputs=[experimental_checkbox],
-        outputs=[emo_control_method, advanced_settings_group,example_table.dataset]  # 高级参数Accordion
-    )
-
-    max_text_tokens_per_segment.change(
+    max_text_tokens_per_sentence.change(
         on_input_text_change,
-        inputs=[input_text_single, max_text_tokens_per_segment],
-        outputs=[segments_preview]
+        inputs=[input_text_single, max_text_tokens_per_sentence],
+        outputs=[sentences_preview]
     )
+    
+    # Handle explicit save-to-library action (decoupled from file selection)
+    def on_save_to_library(audio_file, custom_name):
+        if audio_file is None:
+            raise gr.Error("请先选择或录制参考音频")
+        if not custom_name or not str(custom_name).strip():
+            raise gr.Error("请填写自定义文件名")
+        saved_path = save_uploaded_audio(audio_file, custom_name)
+        files = get_reference_audio_files()
+        choices = [os.path.basename(f) for f in files] if files else []
+        value = os.path.basename(saved_path) if saved_path and os.path.exists(saved_path) else (choices[0] if choices else None)
+        # Clear uploader value (cannot set new filename visually due to browser limits)
+        return gr.update(value=None), gr.update(choices=choices, value=value), os.path.basename(saved_path)
 
-    prompt_audio.upload(update_prompt_audio,
-                         inputs=[],
-                         outputs=[gen_button])
+    save_to_lib_btn.click(
+        on_save_to_library,
+        inputs=[prompt_audio, filename_input],
+        outputs=[prompt_audio, reference_dropdown, saved_filename]
+    )
+    
+    # Handle refresh button for reference audio list
+    refresh_button.click(
+        refresh_reference_list,
+        inputs=[],
+        outputs=[reference_dropdown]
+    )
+    
+    # Handle reference audio selection
+    reference_dropdown.change(
+        select_reference_audio,
+        inputs=[reference_dropdown],
+        outputs=[]  # We don't need to update UI, just internal state
+    )
 
     gen_button.click(gen_single,
-                     inputs=[emo_control_method,prompt_audio, input_text_single, emo_upload, emo_weight,
-                            vec1, vec2, vec3, vec4, vec5, vec6, vec7, vec8,
-                             emo_text,emo_random,
-                             max_text_tokens_per_segment,
+                     inputs=[prompt_audio, reference_dropdown, input_text_single, infer_mode,
+                             max_text_tokens_per_sentence, sentences_bucket_max_size,
                              *advanced_params,
                      ],
                      outputs=[output_audio])
-
 
 
 if __name__ == "__main__":
